@@ -152,19 +152,19 @@ class RecommendationsGenerator(IRecommendationsGenerator):
         recs: list[str] = []
         root = plan.get('Plan') or {}
         all_nodes = self._flatten_plans(root) if root else []
-
-        # Aggregate recommendations from specialized generators
-        recs.extend(self._recs_for_seq_scans(all_nodes, lang))
-        recs.extend(self._recs_for_high_mem_ops(all_nodes, lang))
-        recs.extend(self._recs_for_hash_joins(all_nodes, lang))
-        recs.extend(self._recs_for_sorts(all_nodes, lang))
-        recs.extend(self._recs_for_multiple_seq_scans(all_nodes, lang))
-        recs.extend(self._recs_for_predicate_indexing(all_nodes, lang))
-        recs.extend(self._recs_for_wide_row_sorts(all_nodes, lang))
-        recs.extend(self._recs_for_nested_loops(all_nodes, lang))
+        for node in all_nodes:
+            # Aggregate recommendations from specialized generators
+            recs.extend(self._recs_for_seq_scans(node, lang))
+            recs.extend(self._recs_for_high_mem_ops(node, lang))
+            recs.extend(self._recs_for_hash_joins(node, lang))
+            recs.extend(self._recs_for_sorts(node, lang))
+            recs.extend(self._recs_for_multiple_seq_scans(node, lang))
+            recs.extend(self._recs_for_predicate_indexing(node, lang))
+            recs.extend(self._recs_for_wide_row_sorts(node, lang))
+            recs.extend(self._recs_for_nested_loops(node, lang))
+            recs.extend(self._recs_for_aggregates(node, lang))
+            recs.extend(self._recs_for_bitmap_scans(node, lang))
         recs.extend(self._recs_for_many_joins(all_nodes, lang))
-        recs.extend(self._recs_for_aggregates(all_nodes, lang))
-        recs.extend(self._recs_for_bitmap_scans(all_nodes, lang))
 
         # De-duplicate while preserving order
         seen: set[str] = set()
@@ -175,97 +175,87 @@ class RecommendationsGenerator(IRecommendationsGenerator):
                 seen.add(r)
         return uniq_recs
 
-    def _recs_for_seq_scans(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_seq_scans(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            node_type = node.get('Node Type')
-            rel_name = node.get('Relation Name') or node.get('Alias')
+        node_type = node.get('Node Type')
+        rel_name = node.get('Relation Name') or node.get('Alias')
+        plan_rows = node.get('Plan Rows') or 0
+        if (
+            node_type in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN)
+            and rel_name
+            and plan_rows
+            and plan_rows > 10000
+        ):
+            recs.append(self._t('seq_scan_large', lang, node_type=node_type, rel_name=rel_name, plan_rows=plan_rows))
+        return recs
+
+    def _recs_for_high_mem_ops(self, node: dict[str, Any], lang: Lang) -> list[str]:
+        recs: list[str] = []
+        node_type = node.get('Node Type')
+        peak_mem = node.get('Peak Memory Usage') or 0
+        if node_type in (
+            NodeType.AGGREGATE,
+            NodeType.HASH,
+            NodeType.HASH_JOIN,
+            NodeType.SORT,
+            NodeType.GROUP_AGGREGATE,
+            NodeType.HASH_AGGREGATE,
+        ):
+            if peak_mem and isinstance(peak_mem, (int, float)) and peak_mem > 512:
+                recs.append(self._t('high_mem', lang, node_type=node_type, peak_kb=int(peak_mem)))
+        return recs
+
+    def _recs_for_hash_joins(self, node: dict[str, Any], lang: Lang) -> list[str]:
+        recs: list[str] = []
+        if node.get('Node Type') == NodeType.HASH_JOIN:
+            inner_unique = node.get('Inner Unique')
             plan_rows = node.get('Plan Rows') or 0
-            if (
-                node_type in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN)
-                and rel_name
-                and plan_rows
-                and plan_rows > 10000
-            ):
-                recs.append(
-                    self._t('seq_scan_large', lang, node_type=node_type, rel_name=rel_name, plan_rows=plan_rows)
-                )
+            if not inner_unique and plan_rows and plan_rows > 5000:
+                recs.append(self._t('hash_join_large', lang, plan_rows=plan_rows))
         return recs
 
-    def _recs_for_high_mem_ops(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_sorts(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            node_type = node.get('Node Type')
-            peak_mem = node.get('Peak Memory Usage') or 0
-            if node_type in (
-                NodeType.AGGREGATE,
-                NodeType.HASH,
-                NodeType.HASH_JOIN,
-                NodeType.SORT,
-                NodeType.GROUP_AGGREGATE,
-                NodeType.HASH_AGGREGATE,
-            ):
-                if peak_mem and isinstance(peak_mem, (int, float)) and peak_mem > 512:
-                    recs.append(self._t('high_mem', lang, node_type=node_type, peak_kb=int(peak_mem)))
+        if node.get('Node Type') == NodeType.SORT:
+            plan_rows = node.get('Plan Rows') or 0
+            sort_keys = node.get('Sort Key')
+            if plan_rows and plan_rows > 5000 and sort_keys:
+                recs.append(self._t('expensive_sort', lang, plan_rows=plan_rows, keys=', '.join(sort_keys)))
         return recs
 
-    def _recs_for_hash_joins(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
-        recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.HASH_JOIN:
-                inner_unique = node.get('Inner Unique')
-                plan_rows = node.get('Plan Rows') or 0
-                if not inner_unique and plan_rows and plan_rows > 5000:
-                    recs.append(self._t('hash_join_large', lang, plan_rows=plan_rows))
-        return recs
-
-    def _recs_for_sorts(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
-        recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.SORT:
-                plan_rows = node.get('Plan Rows') or 0
-                sort_keys = node.get('Sort Key')
-                if plan_rows and plan_rows > 5000 and sort_keys:
-                    recs.append(self._t('expensive_sort', lang, plan_rows=plan_rows, keys=', '.join(sort_keys)))
-        return recs
-
-    def _recs_for_multiple_seq_scans(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_multiple_seq_scans(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
         rel_scan_counts: dict[str, int] = {}
-        for node in all_nodes:
-            if node.get('Node Type') in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN):
-                rel = node.get('Relation Name') or node.get('Alias')
-                if rel:
-                    rel_scan_counts[rel] = rel_scan_counts.get(rel, 0) + 1
+        if node.get('Node Type') in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN):
+            rel = node.get('Relation Name') or node.get('Alias')
+            if rel:
+                rel_scan_counts[rel] = rel_scan_counts.get(rel, 0) + 1
         for rel, count in rel_scan_counts.items():
             if count >= 2:
                 recs.append(self._t('multiple_seq_scans', lang, rel=rel))
         return recs
 
-    def _recs_for_predicate_indexing(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_predicate_indexing(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            filter_text = node.get('Filter')
-            if filter_text and any(tok in str(filter_text) for tok in ('date', 'status', 'created_at', 'updated_at')):
-                recs.append(self._t('predicate_indexing', lang))
+        filter_text = node.get('Filter')
+        if filter_text and any(tok in str(filter_text) for tok in ('date', 'status', 'created_at', 'updated_at')):
+            recs.append(self._t('predicate_indexing', lang))
         return recs
 
-    def _recs_for_wide_row_sorts(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_wide_row_sorts(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.SORT:
-                plan_width = node.get('Plan Width', 0)
-                if plan_width > 1000:
-                    recs.append(self._t('wide_row_sort', lang, plan_width=plan_width))
+        if node.get('Node Type') == NodeType.SORT:
+            plan_width = node.get('Plan Width', 0)
+            if plan_width > 1000:
+                recs.append(self._t('wide_row_sort', lang, plan_width=plan_width))
         return recs
 
-    def _recs_for_nested_loops(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_nested_loops(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.NESTED_LOOP:
-                plan_rows = node.get('Plan Rows', 0)
-                if plan_rows > 5000:
-                    recs.append(self._t('nested_loop_large', lang, plan_rows=plan_rows))
+        if node.get('Node Type') == NodeType.NESTED_LOOP:
+            plan_rows = node.get('Plan Rows', 0)
+            if plan_rows > 5000:
+                recs.append(self._t('nested_loop_large', lang, plan_rows=plan_rows))
         return recs
 
     def _recs_for_many_joins(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
@@ -275,24 +265,22 @@ class RecommendationsGenerator(IRecommendationsGenerator):
             recs.append(self._t('many_joins', lang, join_count=join_count))
         return recs
 
-    def _recs_for_aggregates(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_aggregates(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.AGGREGATE:
-                group_keys = node.get('Group Key')
-                if group_keys:
-                    # Check if aggregation is done on a seq scan (suggests missing index)
-                    has_seq_scan_child = any(
-                        child.get('Node Type') in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN)
-                        for child in node.get('Plans', [])
-                    )
-                    if has_seq_scan_child:
-                        recs.append(self._t('aggregate_without_index', lang, group_keys=', '.join(group_keys)))
+        if node.get('Node Type') == NodeType.AGGREGATE:
+            group_keys = node.get('Group Key')
+            if group_keys:
+                # Check if aggregation is done on a seq scan (suggests missing index)
+                has_seq_scan_child = any(
+                    child.get('Node Type') in (NodeType.SEQ_SCAN, NodeType.PARALLEL_SEQ_SCAN)
+                    for child in node.get('Plans', [])
+                )
+                if has_seq_scan_child:
+                    recs.append(self._t('aggregate_without_index', lang, group_keys=', '.join(group_keys)))
         return recs
 
-    def _recs_for_bitmap_scans(self, all_nodes: list[dict[str, Any]], lang: Lang) -> list[str]:
+    def _recs_for_bitmap_scans(self, node: dict[str, Any], lang: Lang) -> list[str]:
         recs: list[str] = []
-        for node in all_nodes:
-            if node.get('Node Type') == NodeType.BITMAP_HEAP_SCAN:
-                recs.append(self._t('bitmap_heap_scan', lang))
+        if node.get('Node Type') == NodeType.BITMAP_HEAP_SCAN:
+            recs.append(self._t('bitmap_heap_scan', lang))
         return recs
